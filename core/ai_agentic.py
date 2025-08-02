@@ -1,8 +1,9 @@
-"""AI Agent for question answering using Ollama integration."""
+"""AI Agent for question answering using Ollama integration - Fixed with robust initialization."""
 
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import time
+import numpy as np
 
 from langchain.schema import Document
 from langchain.prompts import PromptTemplate
@@ -10,54 +11,124 @@ from langchain.chains import RetrievalQA
 from langchain.llms.base import LLM
 from langchain.callbacks.manager import CallbackManagerForLLMRun
 
-from core.document_processor import DocumentProcessor
-from core.ollama_llm import create_ollama_llm
 from config import config
 
 logger = logging.getLogger(__name__)
 
+def convert_numpy_types(obj):
+    """Convert numpy types to Python native types for JSON serialization."""
+    if isinstance(obj, np.integer):
+        return int(obj)
+    elif isinstance(obj, np.floating):
+        return float(obj)
+    elif isinstance(obj, np.ndarray):
+        return obj.tolist()
+    elif isinstance(obj, dict):
+        return {key: convert_numpy_types(value) for key, value in obj.items()}
+    elif isinstance(obj, list):
+        return [convert_numpy_types(item) for item in obj]
+    return obj
+
 class DocumentAIAgent:
     """Main AI Agent for document-based question answering."""
     
-    def __init__(self):  # Fixed: double underscores
+    def __init__(self):
         """Initialize the AI agent with document processor and language model."""
-        # Initialize attributes first to prevent AttributeError
+        # Initialize all attributes first to prevent AttributeError
         self.document_processor = None
         self.llm = None
+        self.initialization_error = None
+        self._initialized = False
         
         try:
             logger.info("🔄 Initializing DocumentAIAgent...")
             
             # Initialize document processor
             logger.info("📄 Creating document processor...")
-            self.document_processor = DocumentProcessor()
+            self._init_document_processor()
             
             # Initialize LLM
             logger.info("🤖 Creating Ollama LLM...")
-            self.llm = create_ollama_llm()
+            self._init_llm()
             
             # Setup prompts
             logger.info("📝 Setting up prompts...")
             self._setup_qa_prompts()
             
+            self._initialized = True
             logger.info("✅ DocumentAIAgent initialized successfully")
             
         except Exception as e:
+            self.initialization_error = str(e)
             logger.error(f"❌ Error initializing DocumentAIAgent: {e}")
-            # Don't raise - let the agent work in degraded mode
             logger.warning("⚠ Agent running in degraded mode")
+    
+    def _init_document_processor(self):
+        """Initialize document processor with error handling."""
+        try:
+            from core.document_processor import DocumentProcessor
+            self.document_processor = DocumentProcessor()
+            logger.info("✅ Document processor initialized")
+        except Exception as e:
+            logger.error(f"❌ Failed to initialize document processor: {e}")
+            self.document_processor = None
+            raise
+    
+    def _init_llm(self):
+        """Initialize LLM with error handling."""
+        try:
+            from core.ollama_llm import create_ollama_llm
+            self.llm = create_ollama_llm()
+            logger.info("✅ LLM initialized")
+        except Exception as e:
+            logger.error(f"❌ Failed to initialize LLM: {e}")
+            self.llm = None
+            raise
     
     def is_ready(self) -> bool:
         """Check if the AI agent is ready to handle requests."""
         try:
-            return (
-                self.document_processor is not None and
-                self.document_processor.is_ready() and
-                self.llm is not None
-            )
+            # Check if initialization completed successfully
+            if not self._initialized:
+                logger.debug("Agent not initialized")
+                return False
+            
+            # Check if document processor exists and is ready
+            if not hasattr(self, 'document_processor') or self.document_processor is None:
+                logger.debug("Document processor not available")
+                return False
+            
+            if not self.document_processor.is_ready():
+                logger.debug("Document processor not ready")
+                return False
+            
+            # Check if LLM exists
+            if not hasattr(self, 'llm') or self.llm is None:
+                logger.debug("LLM not available")
+                return False
+            
+            return True
+            
         except Exception as e:
             logger.error(f"Error checking readiness: {e}")
             return False
+    
+    def get_initialization_status(self) -> Dict[str, Any]:
+        """Get detailed initialization status for debugging."""
+        status = {
+            "initialized": self._initialized,
+            "has_document_processor": hasattr(self, 'document_processor') and self.document_processor is not None,
+            "has_llm": hasattr(self, 'llm') and self.llm is not None,
+            "error": self.initialization_error
+        }
+        
+        if hasattr(self, 'document_processor') and self.document_processor is not None:
+            try:
+                status["document_processor_ready"] = self.document_processor.is_ready()
+            except Exception as e:
+                status["document_processor_error"] = str(e)
+        
+        return status
     
     def _setup_qa_prompts(self):
         """Set up the QA prompt templates."""
@@ -95,13 +166,16 @@ Summary:""",
                 'successful': [],
                 'failed': file_paths,
                 'total_chunks': 0,
-                'error': 'Agent not properly initialized'
+                'error': f'Agent not properly initialized: {self.initialization_error}'
             }
         
         try:
             path_objects = [Path(fp) for fp in file_paths]
             result = self.document_processor.process_multiple_documents(path_objects)
             logger.info(f"📊 Processed {len(result.get('successful', []))} documents successfully")
+            
+            # Convert numpy types to ensure JSON serialization
+            result = convert_numpy_types(result)
             return result
         except Exception as e:
             logger.error(f"❌ Error processing documents: {e}")
@@ -122,6 +196,9 @@ Summary:""",
         
         # Convert distance to confidence (approximate)
         confidence = max(0.0, 1.0 - (best_score / 2.0))
+        
+        # Ensure it's a Python float, not numpy float
+        confidence = float(confidence)
         return min(confidence, 1.0)
     
     def _format_sources(self, retrieved_docs: List[Tuple[Document, float]]) -> List[Dict]:
@@ -130,10 +207,14 @@ Summary:""",
         seen_sources = set()
         
         for doc, score in retrieved_docs:
+            # Convert numpy types to Python types
+            score = float(score)
+            confidence_score = float(1.0 - (score / 2.0))  # Convert to confidence-like score
+            
             source_info = {
                 'filename': doc.metadata.get('filename', 'Unknown'),
                 'page': doc.metadata.get('page', 'N/A'),
-                'score': round(1.0 - (score / 2.0), 3),  # Convert to confidence-like score
+                'score': round(confidence_score, 3),
                 'snippet': doc.page_content[:200] + "..." if len(doc.page_content) > 200 else doc.page_content
             }
             
@@ -149,11 +230,14 @@ Summary:""",
         """Answer a question based on processed documents."""
         # Check if components are ready
         if not self.is_ready():
+            status = self.get_initialization_status()
+            error_msg = f"The AI agent is not properly initialized. Status: {status}"
+            logger.error(error_msg)
             return {
                 'answer': "The AI agent is not properly initialized. Please check the system status.",
                 'confidence': 0.0,
                 'sources': [],
-                'error': "Agent not ready"
+                'error': error_msg
             }
         
         try:
@@ -188,7 +272,7 @@ Summary:""",
             if confidence < confidence_threshold:
                 return {
                     'answer': "I don't have enough relevant information to provide a confident answer to your question.",
-                    'confidence': confidence,
+                    'confidence': float(confidence),  # Ensure Python float
                     'sources': self._format_sources(retrieved_docs),
                     'error': "Low confidence"
                 }
@@ -205,12 +289,15 @@ Summary:""",
             if not answer or answer.lower() in ['', 'i don\'t know', 'i don\'t know.']:
                 answer = "Based on the available documents, I cannot provide a specific answer to your question."
             
-            return {
+            result = {
                 'answer': answer,
-                'confidence': confidence,
+                'confidence': float(confidence),  # Ensure Python float
                 'sources': self._format_sources(retrieved_docs),
                 'error': None
             }
+            
+            # Convert any remaining numpy types
+            return convert_numpy_types(result)
         
         except Exception as e:
             logger.error(f"❌ Error answering question: {e}")
@@ -241,7 +328,7 @@ Summary:""",
                     # Restore original config
                     self.llm.update_config(original_config)
                 
-                return result
+                return convert_numpy_types(result)
             else:
                 # Use default configuration
                 return self.ask_question(question)
@@ -258,6 +345,14 @@ Summary:""",
     def summarize_documents(self, query: str = None, max_docs: int = 10) -> Dict:
         """Generate a summary of uploaded documents."""
         try:
+            if not self.is_ready():
+                return {
+                    'summary': "The AI agent is not properly initialized. Please check the system status.",
+                    'confidence': 0.0,
+                    'sources': [],
+                    'error': "Agent not ready"
+                }
+            
             if not self.document_processor.has_documents():
                 return {
                     'summary': "No documents have been uploaded yet. Please upload some documents first.",
@@ -295,12 +390,14 @@ Summary:""",
                     'snippet': doc.page_content[:150] + "..." if len(doc.page_content) > 150 else doc.page_content
                 })
             
-            return {
+            result = {
                 'summary': summary,
                 'confidence': 0.8,  # Summaries generally have good confidence
                 'sources': sources,
                 'document_count': len(docs)
             }
+            
+            return convert_numpy_types(result)
         
         except Exception as e:
             logger.error(f"Error in summarize_documents: {e}")
@@ -314,6 +411,9 @@ Summary:""",
     def get_similar_questions(self, question: str, limit: int = 3) -> List[str]:
         """Get similar questions based on document content."""
         try:
+            if not self.is_ready():
+                return []
+                
             retrieved_docs = self.document_processor.search_documents(question, k=limit)
             
             similar_questions = []
@@ -341,6 +441,9 @@ Summary:""",
     def analyze_document(self, file_path: str) -> Dict:
         """Analyze a specific document."""
         try:
+            if not self.is_ready():
+                return {'error': 'AI agent not properly initialized'}
+                
             from pathlib import Path
             
             # Process the document if not already processed
@@ -372,12 +475,14 @@ Summary:""",
             
             analysis = self.llm._call(analysis_prompt)
             
-            return {
+            result = {
                 'filename': file_path_obj.name,
                 'analysis': analysis,
                 'word_count': len(content.split()),
                 'char_count': len(content)
             }
+            
+            return convert_numpy_types(result)
         
         except Exception as e:
             logger.error(f"Error analyzing document: {e}")
@@ -386,35 +491,50 @@ Summary:""",
     def get_stats(self) -> Dict:
         """Get statistics about the AI agent."""
         try:
-            if not self.document_processor:
-                return {
-                    'error': 'Document processor not initialized',
-                    'agent_ready': False,
-                    'has_documents': False
-                }
-            
-            doc_stats = self.document_processor.get_stats()
-            
-            return {
-                **doc_stats,
-                'generation_model': getattr(self.llm, 'model', config.get('ollama.model', 'gemma:latest')),
-                'top_k_retrieval': config.get("document_processing.top_k_retrieval", 5),
-                'confidence_threshold': config.get("document_processing.confidence_threshold", 0.7),
+            # Basic stats even if not fully initialized
+            base_stats = {
                 'agent_ready': self.is_ready(),
-                'has_documents': self.document_processor.has_documents()
+                'initialization_status': self.get_initialization_status(),
+                'generation_model': getattr(self.llm, 'model', config.get('ollama.model', 'gemma:latest')) if self.llm else 'Not available',
+                'top_k_retrieval': config.get("document_processing.top_k_retrieval", 5),
+                'confidence_threshold': config.get("document_processing.confidence_threshold", 0.7)
             }
+            
+            # Add document processor stats if available
+            if hasattr(self, 'document_processor') and self.document_processor is not None:
+                try:
+                    doc_stats = self.document_processor.get_stats()
+                    base_stats.update(doc_stats)
+                    base_stats['has_documents'] = self.document_processor.has_documents()
+                except Exception as e:
+                    base_stats['document_processor_error'] = str(e)
+                    base_stats['has_documents'] = False
+            else:
+                base_stats.update({
+                    'total_documents': 0,
+                    'vector_store_size': 0,
+                    'embedding_model': 'Not available',
+                    'vector_store_type': 'Not available',
+                    'has_vector_store': False,
+                    'has_documents': False
+                })
+            
+            return convert_numpy_types(base_stats)
+            
         except Exception as e:
             logger.error(f"Error getting stats: {e}")
             return {
                 'error': str(e),
                 'agent_ready': False,
-                'has_documents': False
+                'has_documents': False,
+                'initialization_status': self.get_initialization_status()
             }
     
     def clear_knowledge_base(self) -> bool:
         """Clear all processed documents."""
         try:
-            if not self.document_processor:
+            if not hasattr(self, 'document_processor') or self.document_processor is None:
+                logger.warning("Document processor not available for clearing")
                 return False
             return self.document_processor.clear_vector_store()
         except Exception as e:
@@ -425,7 +545,7 @@ Summary:""",
         """Reload configuration and reinitialize components."""
         try:
             # Reinitialize LLM with new config
-            self.llm = create_ollama_llm()
+            self._init_llm()
             logger.info("✅ Configuration reloaded successfully")
             return True
         except Exception as e:
@@ -437,17 +557,24 @@ Summary:""",
         health = {
             'status': 'healthy',
             'components': {},
-            'timestamp': time.time()
+            'timestamp': time.time(),
+            'initialization_status': self.get_initialization_status()
         }
         
         try:
             # Check document processor
-            if self.document_processor:
-                health['components']['document_processor'] = {
-                    'status': 'healthy' if self.document_processor.is_ready() else 'unhealthy',
-                    'has_documents': self.document_processor.has_documents(),
-                    'document_count': self.document_processor.get_document_count()
-                }
+            if hasattr(self, 'document_processor') and self.document_processor is not None:
+                try:
+                    health['components']['document_processor'] = {
+                        'status': 'healthy' if self.document_processor.is_ready() else 'unhealthy',
+                        'has_documents': self.document_processor.has_documents(),
+                        'document_count': self.document_processor.get_document_count()
+                    }
+                except Exception as e:
+                    health['components']['document_processor'] = {
+                        'status': 'unhealthy',
+                        'error': str(e)
+                    }
             else:
                 health['components']['document_processor'] = {
                     'status': 'unhealthy',
@@ -455,22 +582,22 @@ Summary:""",
                 }
             
             # Check LLM
-            try:
-                if self.llm:
+            if hasattr(self, 'llm') and self.llm is not None:
+                try:
                     test_response = self.llm._call("Hello")
                     health['components']['llm'] = {
                         'status': 'healthy' if test_response else 'unhealthy',
                         'model': getattr(self.llm, 'model', 'Unknown')
                     }
-                else:
+                except Exception as e:
                     health['components']['llm'] = {
                         'status': 'unhealthy',
-                        'error': 'LLM not initialized'
+                        'error': str(e)
                     }
-            except Exception as e:
+            else:
                 health['components']['llm'] = {
                     'status': 'unhealthy',
-                    'error': str(e)
+                    'error': 'LLM not initialized'
                 }
             
             # Overall status
@@ -486,4 +613,4 @@ Summary:""",
             health['status'] = 'unhealthy'
             health['error'] = str(e)
         
-        return health
+        return convert_numpy_types(health)

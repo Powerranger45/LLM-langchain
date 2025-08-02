@@ -1,15 +1,18 @@
-"""FastAPI application for Document AI Agent with Ollama integration."""
+"""FastAPI application for Document AI Agent with Ollama integration - Fixed numpy serialization."""
 
 import logging
 import shutil
+import json
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 import aiofiles
+import numpy as np
 
 from fastapi import FastAPI, File, UploadFile, HTTPException, Request, Body
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
 
 from core.ai_agentic import DocumentAIAgent
@@ -23,6 +26,31 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+# Custom JSON encoder to handle numpy types
+class NumpyEncoder(json.JSONEncoder):
+    def default(self, obj):
+        if isinstance(obj, np.integer):
+            return int(obj)
+        elif isinstance(obj, np.floating):
+            return float(obj)
+        elif isinstance(obj, np.ndarray):
+            return obj.tolist()
+        return super(NumpyEncoder, self).default(obj)
+
+def convert_numpy_types(obj):
+    """Convert numpy types to Python native types for JSON serialization."""
+    if isinstance(obj, np.integer):
+        return int(obj)
+    elif isinstance(obj, np.floating):
+        return float(obj)
+    elif isinstance(obj, np.ndarray):
+        return obj.tolist()
+    elif isinstance(obj, dict):
+        return {key: convert_numpy_types(value) for key, value in obj.items()}
+    elif isinstance(obj, list):
+        return [convert_numpy_types(item) for item in obj]
+    return obj
 
 # Initialize FastAPI app
 app = FastAPI(
@@ -75,6 +103,13 @@ class StatusResponse(BaseModel):
     agent_stats: Dict[str, Any]
     config_summary: Dict[str, Any]
 
+# Custom JSONResponse class to handle numpy types
+class NumpyJSONResponse(JSONResponse):
+    def render(self, content: Any) -> bytes:
+        # Convert numpy types before rendering
+        content = convert_numpy_types(content)
+        return super().render(content)
+
 @app.get("/", response_class=HTMLResponse)
 async def home(request: Request):
     """Render the main page."""
@@ -83,7 +118,7 @@ async def home(request: Request):
         "config": config._config
     })
 
-@app.post("/upload", response_class=JSONResponse)
+@app.post("/upload")
 async def upload_documents(files: List[UploadFile] = File(...)):
     """Upload and process multiple documents."""
     try:
@@ -136,30 +171,33 @@ async def upload_documents(files: List[UploadFile] = File(...)):
         if not uploaded_files:
             return JSONResponse(
                 status_code=400,
-                content={
+                content=convert_numpy_types({
                     "message": "No files were successfully uploaded",
                     "failed_files": failed_files
-                }
+                })
             )
         
         # Process uploaded documents
         if not ai_agent or not ai_agent.is_ready():
             return JSONResponse(
                 status_code=503,
-                content={
+                content=convert_numpy_types({
                     "message": "AI Agent is not ready. Please check system status.",
                     "failed_files": [f["filename"] for f in failed_files] + uploaded_files
-                }
+                })
             )
         
         processing_results = ai_agent.process_documents(uploaded_files)
         
-        return JSONResponse(content={
+        # Ensure numpy types are converted
+        response_content = convert_numpy_types({
             "message": f"Successfully processed {len(processing_results['successful'])} documents",
             "successful_files": processing_results['successful'],
             "failed_files": processing_results['failed'] + [f["filename"] for f in failed_files],
             "total_chunks": processing_results['total_chunks']
         })
+        
+        return JSONResponse(content=response_content)
     
     except Exception as e:
         logger.error(f"Error in upload endpoint: {e}")
@@ -186,6 +224,8 @@ async def ask_question(request: QuestionRequest):
         result["processing_time"] = round(processing_time, 2)
         result["model_used"] = config.get("ollama.model", "gemma:latest")
         
+        # Convert numpy types and return
+        result = convert_numpy_types(result)
         return QuestionResponse(**result)
     
     except Exception as e:
@@ -238,6 +278,8 @@ async def ask_question_with_payload(payload: Dict[str, Any] = Body(...)):
             "config_used": temp_config if temp_config else "default"
         })
         
+        # Convert numpy types and return
+        result = convert_numpy_types(result)
         return JSONResponse(content=result)
     
     except Exception as e:
@@ -260,11 +302,13 @@ async def update_configuration(request: ConfigUpdateRequest):
             ai_agent = DocumentAIAgent()
             logger.info("AI agent reinitialized with new configuration")
         
-        return JSONResponse(content={
+        response_content = convert_numpy_types({
             "message": "Configuration updated successfully",
             "updated_sections": list(new_config.keys()),
             "current_config": config._config
         })
+        
+        return JSONResponse(content=response_content)
     
     except Exception as e:
         logger.error(f"Error updating configuration: {e}")
@@ -274,11 +318,13 @@ async def update_configuration(request: ConfigUpdateRequest):
 async def get_configuration():
     """Get current system configuration."""
     try:
-        return JSONResponse(content={
+        response_content = convert_numpy_types({
             "config": config._config,
             "paths": {name: str(path) for name, path in config.get_paths().items()},
             "status": "active"
         })
+        
+        return JSONResponse(content=response_content)
     
     except Exception as e:
         logger.error(f"Error getting configuration: {e}")
@@ -294,33 +340,36 @@ async def manage_models(request: ModelRequest):
         if action == "pull":
             success = ModelManager.pull_model(model_name)
             if success:
-                return JSONResponse(content={
+                response_content = convert_numpy_types({
                     "message": f"Model {model_name} pulled successfully",
                     "action": "pull",
                     "model": model_name
                 })
+                return JSONResponse(content=response_content)
             else:
                 raise HTTPException(status_code=500, detail=f"Failed to pull model {model_name}")
         
         elif action == "delete":
             success = ModelManager.delete_model(model_name)
             if success:
-                return JSONResponse(content={
+                response_content = convert_numpy_types({
                     "message": f"Model {model_name} deleted successfully",
                     "action": "delete",
                     "model": model_name
                 })
+                return JSONResponse(content=response_content)
             else:
                 raise HTTPException(status_code=500, detail=f"Failed to delete model {model_name}")
         
         elif action == "info":
             model_info = ModelManager.get_model_info(model_name)
             if model_info:
-                return JSONResponse(content={
+                response_content = convert_numpy_types({
                     "model_info": model_info,
                     "action": "info",
                     "model": model_name
                 })
+                return JSONResponse(content=response_content)
             else:
                 raise HTTPException(status_code=404, detail=f"Model {model_name} not found")
         
@@ -336,11 +385,13 @@ async def list_models():
     """List available Ollama models."""
     try:
         models = ModelManager.list_models()
-        return JSONResponse(content={
+        response_content = convert_numpy_types({
             "models": models,
             "count": len(models),
             "current_model": config.get("ollama.model", "gemma:8b")
         })
+        
+        return JSONResponse(content=response_content)
     
     except Exception as e:
         logger.error(f"Error listing models: {e}")
@@ -354,7 +405,7 @@ async def get_system_status():
         ollama_status = validate_ollama_setup()
         
         # Get agent statistics
-        agent_stats = ai_agent.get_stats()
+        agent_stats = ai_agent.get_stats() if ai_agent else {"error": "AI agent not available"}
         
         # Get configuration summary
         config_summary = {
@@ -374,12 +425,14 @@ async def get_system_status():
         else:
             overall_status = "unhealthy"
         
-        return StatusResponse(
-            status=overall_status,
-            ollama_status=ollama_status,
-            agent_stats=agent_stats,
-            config_summary=config_summary
-        )
+        response_content = convert_numpy_types({
+            "status": overall_status,
+            "ollama_status": ollama_status,
+            "agent_stats": agent_stats,
+            "config_summary": config_summary
+        })
+        
+        return StatusResponse(**response_content)
     
     except Exception as e:
         logger.error(f"Error in status endpoint: {e}")
@@ -389,7 +442,7 @@ async def get_system_status():
 async def clear_documents():
     """Clear all processed documents."""
     try:
-        success = ai_agent.clear_knowledge_base()
+        success = ai_agent.clear_knowledge_base() if ai_agent else False
         
         # Also clear uploaded files
         uploads_dir = config.get_paths()["uploads"]
@@ -398,7 +451,8 @@ async def clear_documents():
             uploads_dir.mkdir(exist_ok=True)
         
         if success:
-            return JSONResponse(content={"message": "Successfully cleared all documents"})
+            response_content = convert_numpy_types({"message": "Successfully cleared all documents"})
+            return JSONResponse(content=response_content)
         else:
             raise HTTPException(status_code=500, detail="Failed to clear documents")
     
@@ -434,11 +488,17 @@ async def health_check():
         
         # Check AI agent
         try:
-            agent_stats = ai_agent.get_stats()
-            health_status["checks"]["ai_agent"] = {
-                "initialized": True,
-                "stats": agent_stats
-            }
+            if ai_agent:
+                agent_stats = ai_agent.get_stats()
+                health_status["checks"]["ai_agent"] = {
+                    "initialized": True,
+                    "stats": agent_stats
+                }
+            else:
+                health_status["checks"]["ai_agent"] = {
+                    "initialized": False,
+                    "error": "AI agent not initialized"
+                }
         except Exception as e:
             health_status["checks"]["ai_agent"] = {
                 "initialized": False,
@@ -452,6 +512,9 @@ async def health_check():
             health_status["status"] = "degraded"
         
         status_code = 200 if health_status["status"] == "healthy" else 503
+        
+        # Convert numpy types and return
+        health_status = convert_numpy_types(health_status)
         
         return JSONResponse(
             content=health_status,
@@ -467,6 +530,54 @@ async def health_check():
             },
             status_code=503
         )
+
+@app.get("/stats")
+async def get_stats():
+    """Get statistics endpoint."""
+    try:
+        if ai_agent:
+            stats = ai_agent.get_stats()
+        else:
+            stats = {
+                "total_documents": 0,
+                "vector_store_size": 0,
+                "embedding_model": "Not available",
+                "generation_model": "Not available",
+                "agent_ready": False,
+                "has_documents": False
+            }
+        
+        # Convert numpy types and return
+        stats = convert_numpy_types(stats)
+        return JSONResponse(content=stats)
+    
+    except Exception as e:
+        logger.error(f"Error getting stats: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/debug/search")
+async def debug_search(payload: Dict[str, Any] = Body(...)):
+    """Debug endpoint to see what chunks are retrieved."""
+    try:
+        question = payload.get("question", "")
+        if not ai_agent or not ai_agent.is_ready():
+            return {"error": "Agent not ready"}
+        
+        # Get raw search results
+        retrieved_docs = ai_agent.document_processor.search_with_scores(question, k=10)
+        
+        debug_results = []
+        for doc, score in retrieved_docs:
+            debug_results.append({
+                "score": float(score),
+                "confidence": float(1.0 - (score / 2.0)),
+                "content": doc.page_content[:500],
+                "metadata": doc.metadata
+            })
+        
+        return {"results": debug_results}
+    except Exception as e:
+        return {"error": str(e)}
 
 # Error handlers
 @app.exception_handler(404)
@@ -501,7 +612,7 @@ async def startup_event():
     # Log configuration summary
     logger.info(f"Configuration: {config.get('ollama.model')} @ {config.get('ollama.base_url')}")
 
-if __name__ == "__main__":
+if __name__ == "_main_":
     import uvicorn
     
     logger.info("Starting Document AI Agent server...")
